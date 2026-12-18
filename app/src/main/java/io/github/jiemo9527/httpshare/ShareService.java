@@ -282,6 +282,7 @@ public class ShareService extends Service {
         new Thread(() -> {
             try {
                 SSLContext ssl = prefs.https() ? Tls.context(getFilesDir(), allAddresses()) : null;
+                final io.github.jiemo9527.httpshare.mcp.McpEndpoint mcp = mcpEndpoint(prefs);
                 HttpServer.Config cfg = new HttpServer.Config() {
                     @Override
                     public List<HttpServer.Share> shares() {
@@ -343,6 +344,16 @@ public class ShareService extends Service {
                             return null;
                         }
                     }
+
+                    @Override
+                    public String mcpKey() {
+                        return prefs.mcpKey();
+                    }
+
+                    @Override
+                    public io.github.jiemo9527.httpshare.mcp.McpEndpoint mcp() {
+                        return mcp;
+                    }
                 };
                 HttpServer s = new HttpServer(cfg, prefs.port(), ssl, ShareService::log);
                 s.start();
@@ -396,6 +407,33 @@ public class ShareService extends Service {
         return START_NOT_STICKY;
     }
 
+    /**
+     * MCP 文件工具只作用于「内部存储」共享目录，读写权限跟随网页端的两个开关；
+     * 系统位置（ROOT）共享时一律拒绝，不经 MCP 开放 root 访问。
+     */
+    private io.github.jiemo9527.httpshare.mcp.McpEndpoint mcpEndpoint(Prefs prefs) {
+        String type = prefs.shareType();
+        java.io.File root = new java.io.File(prefs.sharePath(Prefs.TYPE_INTERNAL));
+        io.github.jiemo9527.httpshare.mcp.FileTools fs = new io.github.jiemo9527.httpshare.mcp.FileTools(root,
+                () -> {
+                    if (!Prefs.TYPE_INTERNAL.equals(type)) {
+                        return "MCP 只支持「内部存储」共享，当前是系统位置（ROOT）";
+                    }
+                    if (Build.VERSION.SDK_INT >= 30 && !android.os.Environment.isExternalStorageManager()) {
+                        return "HttpShare 没有「所有文件访问」权限";
+                    }
+                    return null;
+                }, prefs::allowUpload, prefs::allowModify);
+        String version = "";
+        try {
+            version = getPackageManager().getPackageInfo(getPackageName(), 0).versionName;
+        } catch (Exception ignored) {
+        }
+        return new io.github.jiemo9527.httpshare.mcp.McpEndpoint(new io.github.jiemo9527.httpshare.mcp.McpProtocol(
+                "httpshare", version, io.github.jiemo9527.httpshare.mcp.ClientConfigs.INSTRUCTIONS,
+                io.github.jiemo9527.httpshare.mcp.McpTools.all(fs)));
+    }
+
     public static java.io.File tunnelBinary(android.content.Context c) {
         return new java.io.File(c.getApplicationInfo().nativeLibraryDir, "libcloudflared.so");
     }
@@ -412,6 +450,7 @@ public class ShareService extends Service {
             return;
         }
         remote = new Remote(tunnelBinary(this), getFilesDir(), prefs.port(), prefs.https(), mode,
+                mode == Remote.MODE_NAMED ? prefs.tunnelToken() : null, prefs.tunnelHost(),
                 new Remote.Listener() {
                     @Override
                     public void onState() {

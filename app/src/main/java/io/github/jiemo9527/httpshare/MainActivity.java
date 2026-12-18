@@ -55,8 +55,11 @@ public class MainActivity extends Activity {
     private int currentTab;
     private final View[] pages = new View[TAB_COUNT];
     private final TextView[] tabs = new TextView[TAB_COUNT];
-    private final TextView[] modeChips = new TextView[3];
+    private final TextView[] modeChips = new TextView[4];
     private final TextView[] fileChips = new TextView[3];
+    private TextView tunnelState;
+    private TextView mcpState;
+    private TextView mcpToggle;
 
     // 浏览页（同步查阅）
     private int browseShare = 0;
@@ -243,8 +246,8 @@ public class MainActivity extends Activity {
         nl.setPadding(0, dp(12), 0, dp(4));
         card.addView(nl);
         LinearLayout modes = horizontal();
-        String[] mn = {"仅局域网", "自动", "CF 隧道"};
-        for (int i = 0; i < 3; i++) {
+        String[] mn = {"仅局域网", "自动", "临时隧道", "固定隧道"};
+        for (int i = 0; i < 4; i++) {
             final int m = i;
             TextView c = text(mn[i], 14);
             c.setGravity(Gravity.CENTER);
@@ -258,7 +261,8 @@ public class MainActivity extends Activity {
             modes.addView(c, lp);
         }
         card.addView(modes);
-        TextView mh = text("自动：检测公网 IPv4；网页仍走 Cloudflare 隧道（本地证书不适用于公网 IP）。外网需先设访问密码。运行中切换会自动重启服务。", 11);
+        TextView mh = text("临时隧道：xxx.trycloudflare.com，每次连接地址都会变。固定隧道：用自己的域名，地址不变，需先在「设置」导入 Token。"
+                + "外网需先设访问密码。运行中切换会自动重启服务。", 11);
         mh.setAlpha(0.6f);
         mh.setPadding(0, dp(4), 0, 0);
         card.addView(mh);
@@ -394,6 +398,10 @@ public class MainActivity extends Activity {
             toast("外网访问需要先在「设置」里设置访问密码");
             return;
         }
+        if (m == Remote.MODE_NAMED && TunnelToken.parse(prefs.tunnelToken()) == null) {
+            toast("先在「设置 → 固定隧道与 MCP」导入隧道 Token");
+            return;
+        }
         if (m != Remote.MODE_OFF && !Remote.binaryAvailable(ShareService.tunnelBinary(this))) {
             toast("本机架构不支持 Cloudflare 隧道；本地证书不支持安全的公网 IPv4 直连");
         }
@@ -456,7 +464,7 @@ public class MainActivity extends Activity {
 
     private void refreshModeChips() {
         int cur = prefs.remoteMode();
-        for (int i = 0; i < 3; i++) {
+        for (int i = 0; i < 4; i++) {
             TextView c = modeChips[i];
             if (c == null) {
                 continue;
@@ -1008,9 +1016,51 @@ public class MainActivity extends Activity {
         page.addView(showFp, wrapLp());
         page.addView(fp);
 
+        section(page, "固定隧道与 MCP");
+        tunnelState = text("", 14);
+        page.addView(tunnelState);
+        LinearLayout tRow = horizontal();
+        tRow.setPadding(0, dp(6), 0, 0);
+        TextView tImport = button("导入隧道 Token", ACCENT, false);
+        tImport.setOnClickListener(v -> editTunnelToken());
+        tRow.addView(tImport);
+        TextView tHost = button("填写域名", ACCENT, false);
+        tHost.setOnClickListener(v -> editTunnelHost());
+        LinearLayout.LayoutParams thl = new LinearLayout.LayoutParams(-2, -2);
+        thl.setMarginStart(dp(6));
+        tRow.addView(tHost, thl);
+        page.addView(tRow);
+        hint(page, "Cloudflare 控制台 → Zero Trust → 网络 → 隧道 → 创建隧道（Cloudflared），复制安装命令里的 Token（或整条命令）粘贴进来。"
+                + "再给隧道添加公共主机名：服务类型和 URL 按下面的状态行填写（开启 HTTPS 时选 HTTPS，并在「其他应用程序设置 → TLS」打开「无 TLS 验证」）。"
+                + "然后在「共享」页把网络方式切到「固定隧道」。Token 用系统 Keystore 加密保存。");
+
+        mcpState = text("", 14);
+        mcpState.setPadding(0, dp(12), 0, 0);
+        page.addView(mcpState);
+        LinearLayout mRow = horizontal();
+        mRow.setPadding(0, dp(6), 0, 0);
+        mcpToggle = button("", ACCENT, false);
+        mcpToggle.setOnClickListener(v -> toggleMcp());
+        mRow.addView(mcpToggle);
+        TextView mCopy = button("复制客户端配置…", ACCENT, false);
+        mCopy.setOnClickListener(v -> pickMcpClient());
+        LinearLayout.LayoutParams mcl = new LinearLayout.LayoutParams(-2, -2);
+        mcl.setMarginStart(dp(6));
+        mRow.addView(mCopy, mcl);
+        TextView mRotate = button("换新密钥", RED, false);
+        mRotate.setOnClickListener(v -> rotateMcpKey());
+        LinearLayout.LayoutParams mrl = new LinearLayout.LayoutParams(-2, -2);
+        mrl.setMarginStart(dp(6));
+        mRow.addView(mRotate, mrl);
+        page.addView(mRow);
+        hint(page, "开启后 地址/mcp 提供 MCP 文件工具（列目录、读写、查找、移动、删除），Claude、Codex、Gemini、Hermes 等客户端可直接调用。"
+                + "使用独立的随机密钥（请求头 Authorization: Bearer），与访问密码无关；只能访问「内部存储」共享目录，"
+                + "读写权限跟随上面「网页端权限」的两个开关。持有密钥就能读写、删除共享目录里的文件，只填进你自己的客户端。");
+
         section(page, "外网访问");
-        hint(page, "网络方式在「共享」页启动按钮上方切换。Cloudflare 临时隧道：手机主动连出，无需公网 IP，流量下也能用；"
-                + "地址形如 xxx.trycloudflare.com，每次启动会变，单文件上传上限约 100 MB。外网访问强制要求设置访问密码。"
+        hint(page, "网络方式在「共享」页启动按钮上方切换。Cloudflare 隧道都是手机主动连出，无需公网 IP，流量下也能用。"
+                + "临时隧道地址形如 xxx.trycloudflare.com，每次连接都会变；固定隧道用自己的域名，地址不变。"
+                + "单文件上传上限约 100 MB。外网访问强制要求设置访问密码。"
                 + "如手机装了 box/mihomo 等透明代理，需让本应用绕过代理。");
 
         section(page, "桌面图标");
@@ -1150,6 +1200,153 @@ public class MainActivity extends Activity {
         dlg.show();
     }
 
+    // ================================================================== 固定隧道与 MCP
+
+    private void refreshTunnelMcp() {
+        if (tunnelState == null) {
+            return;
+        }
+        TunnelToken t = TunnelToken.parse(prefs.tunnelToken());
+        String host = prefs.tunnelHost();
+        String svc = (prefs.https() ? "HTTPS" : "HTTP") + " → localhost:" + prefs.port();
+        tunnelState.setText((t == null ? "隧道 Token：未导入" : "隧道 " + t.tunnelId.substring(0, 8) + "…  指纹 " + t.fingerprint())
+                + "\n域名：" + (host.isEmpty() ? "未填写" : host)
+                + "\nCloudflare 公共主机名的服务：" + svc);
+        String key = prefs.mcpKey();
+        mcpState.setText(key == null ? "MCP：未开启"
+                : "MCP：已开启  " + io.github.jiemo9527.httpshare.mcp.ClientConfigs.url(host)
+                + (Prefs.TYPE_INTERNAL.equals(prefs.shareType()) ? "" : "\n⚠ 当前共享是系统位置（ROOT），MCP 文件工具会拒绝请求"));
+        mcpToggle.setText(key == null ? "开启 MCP" : "关闭 MCP");
+    }
+
+    private void editTunnelToken() {
+        EditText e = edit("粘贴 Token，或整条 cloudflared 安装命令", "");
+        e.setSingleLine(false);
+        e.setMinLines(3);
+        e.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_MULTI_LINE
+                | InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        AlertDialog.Builder b = new AlertDialog.Builder(this).setTitle("导入隧道 Token").setView(wrapDialog(e))
+                .setPositiveButton("保存", (d, w) -> {
+                    TunnelToken t = TunnelToken.parse(e.getText().toString());
+                    if (t == null) {
+                        toast("格式不对：需要 Cloudflare 命名隧道的 Token");
+                        return;
+                    }
+                    prefs.setTunnelToken(t.raw);
+                    ShareService.log("已导入固定隧道 Token，指纹 " + t.fingerprint());
+                    refresh();
+                    if (prefs.remoteMode() == Remote.MODE_NAMED) {
+                        restartService();
+                    }
+                })
+                .setNegativeButton("取消", null);
+        if (prefs.tunnelToken() != null) {
+            b.setNeutralButton("删除", (d, w) -> {
+                if (prefs.remoteMode() == Remote.MODE_NAMED) {
+                    toast("正在使用固定隧道：请先在「共享」页切换网络方式");
+                    return;
+                }
+                prefs.setTunnelToken(null);
+                ShareService.log("已删除固定隧道 Token");
+                refresh();
+            });
+        }
+        b.show();
+    }
+
+    private void editTunnelHost() {
+        EditText e = edit("例如 phone.example.com", prefs.tunnelHost());
+        new AlertDialog.Builder(this).setTitle("固定隧道的公共主机名").setView(wrapDialog(e))
+                .setPositiveButton("保存", (d, w) -> {
+                    String raw = e.getText().toString();
+                    String h = io.github.jiemo9527.httpshare.mcp.ClientConfigs.validHost(raw);
+                    if (h == null && !raw.trim().isEmpty()) {
+                        toast("域名格式不对");
+                        return;
+                    }
+                    prefs.setTunnelHost(h == null ? "" : h);
+                    refresh();
+                    if (prefs.remoteMode() == Remote.MODE_NAMED) {
+                        restartService();
+                    }
+                }).setNegativeButton("取消", null).show();
+    }
+
+    private void toggleMcp() {
+        if (prefs.mcpKey() != null) {
+            new AlertDialog.Builder(this).setTitle("关闭 MCP？")
+                    .setMessage("删除密钥，/mcp 立即停止响应。再次开启会生成新密钥，客户端需要更新配置。")
+                    .setPositiveButton("关闭", (d, w) -> {
+                        prefs.clearMcpKey();
+                        ShareService.log("已关闭 MCP");
+                        refresh();
+                    }).setNegativeButton("取消", null).show();
+            return;
+        }
+        if (!prefs.hasPassword()) {
+            toast("请先设置访问密码（外网访问需要）");
+        }
+        prefs.newMcpKey();
+        ShareService.log("已开启 MCP");
+        refresh();
+        pickMcpClient();
+    }
+
+    private void rotateMcpKey() {
+        if (prefs.mcpKey() == null) {
+            toast("MCP 未开启");
+            return;
+        }
+        new AlertDialog.Builder(this).setTitle("换新密钥？")
+                .setMessage("旧密钥立即失效，所有客户端都要更新配置。")
+                .setPositiveButton("换新", (d, w) -> {
+                    prefs.newMcpKey();
+                    ShareService.log("已更换 MCP 密钥");
+                    toast("已换新，请重新复制配置");
+                    refresh();
+                }).setNegativeButton("取消", null).show();
+    }
+
+    private void pickMcpClient() {
+        String key = prefs.mcpKey();
+        if (key == null) {
+            toast("先开启 MCP");
+            return;
+        }
+        if (prefs.tunnelHost().isEmpty()) {
+            toast("还没填写域名，配置里的地址需要手动替换");
+        }
+        io.github.jiemo9527.httpshare.mcp.ClientConfigs.Client[] all = io.github.jiemo9527.httpshare.mcp.ClientConfigs.Client.values();
+        String[] names = new String[all.length + 1];
+        for (int i = 0; i < all.length; i++) {
+            names[i] = all[i].label;
+        }
+        names[all.length] = "只复制密钥";
+        new AlertDialog.Builder(this).setTitle("复制哪个客户端的配置？")
+                .setItems(names, (d, i) -> {
+                    if (i == all.length) {
+                        copySecret("MCP 密钥", key);
+                    } else {
+                        copySecret(all[i].label + " 配置",
+                                io.github.jiemo9527.httpshare.mcp.ClientConfigs.render(all[i], prefs.tunnelHost(), key));
+                    }
+                }).show();
+    }
+
+    private void restartService() {
+        if (!ShareService.running) {
+            return;
+        }
+        Intent i = new Intent(this, ShareService.class);
+        stopService(i);
+        stateView.setText("正在重启服务…");
+        ui.postDelayed(() -> {
+            ShareService.error = null;
+            startForegroundService(i);
+            ui.postDelayed(this::refresh, 600);
+        }, 700);
+    }
+
     private void restartHint() {
         if (ShareService.running) {
             toast("重启服务后生效");
@@ -1233,6 +1430,7 @@ public class MainActivity extends Activity {
         refreshModeChips();
         refreshFileChips();
         refreshPassword();
+        refreshTunnelMcp();
         if (hideIconSwitch != null) {
             hideIconSwitch.setChecked(isIconHidden());
         }

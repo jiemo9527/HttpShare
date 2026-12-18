@@ -300,13 +300,82 @@ public final class Prefs {
 
     // ---------------------------------------------------------------- 外网
 
-    /** Remote.MODE_OFF / MODE_AUTO(检测公网 IPv4后仍以安全的 Cloudflare 网页隧道为准) / MODE_TUNNEL(总是 Cloudflare) */
+    /** Remote.MODE_OFF / MODE_AUTO(检测公网 IPv4后仍以安全的 Cloudflare 网页隧道为准) / MODE_TUNNEL(总是 Cloudflare 临时隧道)
+     *  / MODE_NAMED(固定隧道：自己的域名 + 导入的 Token) */
     public int remoteMode() {
         return sp.getInt("remote", 0);
     }
 
     public void setRemoteMode(int m) {
         sp.edit().putInt("remote", m).apply();
+    }
+
+    // ---------------------------------------------------------------- 固定隧道
+
+    /** 固定隧道 Token（Keystore 加密保存）；未导入返回 null */
+    public String tunnelToken() {
+        String enc = sp.getString("tunnel_token_enc", null);
+        return enc == null ? null : decrypt(enc);
+    }
+
+    /** 传 null 删除 */
+    public void setTunnelToken(String token) {
+        if (token == null || token.isEmpty()) {
+            sp.edit().remove("tunnel_token_enc").apply();
+            return;
+        }
+        String enc = encrypt(token);
+        if (enc == null) {
+            throw new IllegalStateException("Keystore 不可用，无法安全保存 Token");
+        }
+        sp.edit().putString("tunnel_token_enc", enc).apply();
+    }
+
+    /** 固定隧道的公共主机名（只用于显示地址和生成 MCP 配置） */
+    public String tunnelHost() {
+        return sp.getString("tunnel_host", "");
+    }
+
+    public void setTunnelHost(String h) {
+        sp.edit().putString("tunnel_host", h == null ? "" : h).apply();
+    }
+
+    // ---------------------------------------------------------------- MCP
+
+    private static volatile String cachedMcpKey;
+    private static volatile String cachedMcpEnc;
+
+    /** MCP 密钥（与访问密码独立）；未开启返回 null */
+    public String mcpKey() {
+        String enc = sp.getString("mcp_key_enc", null);
+        if (enc == null) {
+            return null;
+        }
+        if (enc.equals(cachedMcpEnc)) {
+            return cachedMcpKey;
+        }
+        String k = decrypt(enc);
+        cachedMcpKey = k;
+        cachedMcpEnc = enc;
+        return k;
+    }
+
+    /** 生成新的 256 位随机密钥并开启 /mcp；旧密钥立即失效 */
+    public String newMcpKey() {
+        byte[] b = new byte[32];
+        new SecureRandom().nextBytes(b);
+        String k = "hm_" + Base64.encodeToString(b, Base64.NO_WRAP | Base64.URL_SAFE | Base64.NO_PADDING);
+        String enc = encrypt(k);
+        if (enc == null) {
+            throw new IllegalStateException("Keystore 不可用，无法安全保存密钥");
+        }
+        sp.edit().putString("mcp_key_enc", enc).commit();
+        return k;
+    }
+
+    /** 关闭 /mcp：删除密钥 */
+    public void clearMcpKey() {
+        sp.edit().remove("mcp_key_enc").commit();
     }
 
     // ---------------------------------------------------------------- 同步查阅

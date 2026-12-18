@@ -31,6 +31,8 @@ import java.util.Set;
  *   <li>自动模式会检测公网 IPv4；本地 CA 的名称约束不适合为公网 IP 提供可验证 TLS，
  *       所以网页仍启动 Cloudflare 临时隧道，FTP 公网直连也保持关闭。</li>
  *   <li>Cloudflare 临时隧道（trycloudflare.com）只承载网页 HTTP(S)，手机主动连出去，无需公网 IP。</li>
+ *   <li>固定隧道：用户在 Cloudflare 控制台建的命名隧道 + 自己的域名，地址不变；Token 经 0600 私有文件传入
+ *       （--token-file），不出现在命令行和环境变量里，会话结束即删除。</li>
  * </ul>
  *
  * Android 上 Go 程序（cloudflared）用裸 syscall 建连，不经过 bionic 的 netd 标记，
@@ -43,6 +45,7 @@ public final class Remote {
     public static final int MODE_OFF = 0;
     public static final int MODE_AUTO = 1;
     public static final int MODE_TUNNEL = 2;
+    public static final int MODE_NAMED = 3;
 
     public interface Listener {
         void onState();
@@ -64,19 +67,31 @@ public final class Remote {
     private final int port;
     private final boolean https;
     private final int mode;
+    private final String token;
+    private final String hostname;
     private final Listener listener;
     private final List<ServerSocket> relays = new ArrayList<>();
     private volatile Process proc;
     private volatile boolean running;
     private Thread worker;
 
-    public Remote(File bin, File dir, int port, boolean https, int mode, Listener l) {
+    /** @param token 固定隧道 Token（仅 MODE_NAMED）；@param hostname 固定隧道的公共主机名，可为空 */
+    public Remote(File bin, File dir, int port, boolean https, int mode, String token, String hostname, Listener l) {
         this.bin = bin;
         this.dir = dir;
         this.port = port;
         this.https = https;
         this.mode = mode;
+        this.token = token;
+        this.hostname = hostname;
         this.listener = l;
+    }
+
+    /** Token 无效或被撤销：不再盲目重试 */
+    static final class AuthFailed extends IOException {
+        AuthFailed(String m) {
+            super(m);
+        }
     }
 
     public static boolean binaryAvailable(File bin) {
@@ -131,9 +146,20 @@ public final class Remote {
                 } else {
                     ipv6 = globalV6();
                 }
-                runTunnel();
-                backoff = 5;
+                if (mode == MODE_NAMED) {
+                    if (runNamed()) {
+                        backoff = 5;   // 连上过：下次从短间隔重试
+                    }
+                } else {
+                    runTunnel();
+                    backoff = 5;
+                }
             } catch (InterruptedException e) {
+                return;
+            } catch (AuthFailed e) {
+                log("固定隧道：" + e.getMessage());
+                set("隧道 Token 无效或已被撤销，请重新导入（已停止重试）", null);
+                running = false;
                 return;
             } catch (Exception e) {
                 log("外网访问失败：" + e.getMessage());
@@ -232,6 +258,105 @@ public final class Remote {
         proc = null;
         if (running) {
             throw new IOException("cloudflared 退出(" + code + ")");
+        }
+    }
+
+    // ================================================================== 固定隧道
+
+    /** 运行一次固定隧道会话，直到 cloudflared 退出；返回本次是否连上过。Token 问题抛 {@link AuthFailed} */
+    private boolean runNamed() throws Exception {
+        if (!binaryAvailable(bin)) {
+            throw new IOException("本机架构不支持隧道（缺少 cloudflared）");
+        }
+        TunnelToken tok = TunnelToken.parse(token);
+        if (tok == null) {
+            throw new AuthFailed("未导入隧道 Token 或格式不对");
+        }
+        List<InetAddress> edges = resolveEdges();
+        if (edges.isEmpty()) {
+            throw new IOException("无法解析 Cloudflare 边缘节点");
+        }
+        File work = new File(dir, "named-tunnel");
+        if (!work.isDirectory() && !work.mkdirs()) {
+            throw new IOException("无法创建工作目录");
+        }
+        File tokenFile = new File(work, "tunnel.token");
+        boolean connected = false;
+        boolean auth = false;
+        try {
+            writePrivate(tokenFile, tok.raw);
+            List<String> cmd = new ArrayList<>();
+            cmd.add(bin.getAbsolutePath());
+            cmd.add("tunnel");
+            cmd.add("--no-autoupdate");
+            cmd.add("--protocol");
+            cmd.add("http2");
+            cmd.add("--metrics");
+            cmd.add("127.0.0.1:0");
+            for (InetAddress a : edges) {
+                cmd.add("--edge");
+                cmd.add("127.0.0.1:" + startRelay(a));
+            }
+            cmd.add("run");
+            cmd.add("--token-file");
+            cmd.add(tokenFile.getAbsolutePath());
+            set("连接固定隧道…", null);
+            ProcessBuilder pb = new ProcessBuilder(cmd).directory(work).redirectErrorStream(true);
+            pb.environment().put("HOME", work.getAbsolutePath());
+            pb.environment().remove("TUNNEL_TOKEN");
+            proc = pb.start();
+            String publicUrl = hostname == null || hostname.isEmpty() ? null : "https://" + hostname;
+            String scheme = https ? "https" : "http";
+            try (BufferedReader br = new BufferedReader(new InputStreamReader(proc.getInputStream(), StandardCharsets.UTF_8))) {
+                String line;
+                while ((line = br.readLine()) != null) {
+                    CloudflaredLog.Event e = CloudflaredLog.classify(line);
+                    if (e == CloudflaredLog.Event.CONNECTED) {
+                        if (!connected) {
+                            connected = true;
+                            set(publicUrl != null ? "固定隧道已连接" : "固定隧道已连接（未填写域名）", publicUrl);
+                            log("固定隧道已连接" + (publicUrl != null ? " " + publicUrl : ""));
+                        }
+                    } else if (e == CloudflaredLog.Event.AUTH_FAILED) {
+                        auth = true;
+                        log("cloudflared: " + CloudflaredLog.redact(line, tok.raw));
+                    } else if (e == CloudflaredLog.Event.CONFIG) {
+                        if (!line.contains(":" + port) || !line.contains(scheme + ":")) {
+                            log("警告：Cloudflare 上该主机名的服务应为 " + scheme + "://localhost:" + port
+                                    + (https ? "，并开启「无 TLS 验证」" : "") + "，请在控制台核对");
+                        }
+                    } else if (line.contains(" ERR ") && !isNoise(line)) {
+                        log("cloudflared: " + trim(CloudflaredLog.redact(line, tok.raw)));
+                    }
+                }
+            }
+            int code = proc.waitFor();
+            proc = null;
+            if (auth) {
+                throw new AuthFailed("Cloudflare 拒绝了 Token（" + code + "）");
+            }
+            if (running) {
+                throw new IOException("cloudflared 退出(" + code + ")");
+            }
+            return connected;
+        } finally {
+            Process p = proc;
+            if (p != null) {
+                p.destroy();
+                proc = null;
+            }
+            tokenFile.delete();
+        }
+    }
+
+    private static void writePrivate(File f, String content) throws IOException {
+        f.delete();
+        try (FileOutputStream o = new FileOutputStream(f)) {
+            f.setReadable(false, false);
+            f.setWritable(false, false);
+            f.setReadable(true, true);
+            f.setWritable(true, true);
+            o.write(content.getBytes(StandardCharsets.UTF_8));
         }
     }
 

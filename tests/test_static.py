@@ -184,5 +184,45 @@ class StaticTest(unittest.TestCase):
         self.assertLess(srv.index(marker), srv.index("if (!authed(r))"))
 
 
+    def test_named_tunnel_token_never_on_command_line(self):
+        remote = read(JAVA / "Remote.java")
+        named = remote[remote.index("private boolean runNamed()"):remote.index("private static void writePrivate")]
+        self.assertIn('"--token-file"', named)
+        self.assertNotIn('"--token"', named)
+        self.assertIn('remove("TUNNEL_TOKEN")', named)
+        self.assertIn("tokenFile.delete()", named)
+        self.assertIn("CloudflaredLog.redact(", named)
+        # bad token stops retrying instead of hammering Cloudflare
+        self.assertIn("catch (AuthFailed e)", remote)
+        prefs = read(JAVA / "Prefs.java")
+        self.assertIn('"tunnel_token_enc"', prefs)
+        self.assertNotIn('putString("tunnel_token"', prefs)
+
+    def test_mcp_uses_own_key_before_body_and_no_root(self):
+        srv = read(JAVA / "server/HttpServer.java")
+        mcp = srv[srv.index("private boolean mcp(Req r"):srv.index("private boolean mcpReply")]
+        self.assertLess(mcp.index("McpEndpoint.precheck("), mcp.index("r.body.read("))
+        self.assertNotIn("authed(r)", mcp)          # no web cookie
+        self.assertNotIn("basicAuth(r)", mcp)       # no access password
+        self.assertIn("fail(r.ip", mcp)             # wrong keys count toward the IP lockout
+        self.assertLess(srv.index('path.equals("/mcp")'), srv.index("if (!authed(r))"))
+        ep = read(JAVA / "mcp/McpEndpoint.java")
+        self.assertIn("MessageDigest.isEqual", ep)
+        self.assertIn('h.get("origin")', ep)
+        self.assertNotIn("query", ep)
+        svc = read(JAVA / "ShareService.java")
+        factory = svc[svc.index("mcpEndpoint(Prefs prefs)"):svc.index("public static java.io.File tunnelBinary")]
+        self.assertIn("prefs.sharePath(Prefs.TYPE_INTERNAL)", factory)
+        self.assertIn("prefs::allowUpload, prefs::allowModify", factory)
+        self.assertNotIn("RootBackend", factory)
+        self.assertIn('"mcp_key_enc"', read(JAVA / "Prefs.java"))
+
+    def test_mcp_package_is_self_contained(self):
+        for p in (JAVA / "mcp").glob("*.java"):
+            src = re.sub(r"/\*.*?\*/|//[^\n]*", "", read(p), flags=re.S)
+            for banned in (r"\bandroid\.", r"\bRootBackend\b", r"\bHttpServer\b", "alarm"):
+                self.assertIsNone(re.search(banned, src), f"{p.name} references {banned}")
+
+
 if __name__ == "__main__":
     unittest.main()

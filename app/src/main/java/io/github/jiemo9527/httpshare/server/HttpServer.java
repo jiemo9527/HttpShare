@@ -50,6 +50,7 @@ import org.json.JSONObject;
  * GET  /api/zip?p=/0/dir      文件夹打包下载（流式 ZIP）
  * GET  /api/mount.bat         Windows 一键挂载 WebDAV 的脚本（按访问地址生成）
  * *    /dav/...               WebDAV（仅 HTTP Basic 认证，见 {@link #dav}）
+ * POST /mcp                   MCP（独立的 Bearer 密钥，见 {@link #mcp}）
  * </pre>
  *
  * 除登录外所有非 GET 请求必须带 X-HS: 1 头（跨站表单无法设置自定义头，防 CSRF）。
@@ -82,6 +83,12 @@ public final class HttpServer {
 
         /** HTTPS 本地根证书（DER）；未开启 HTTPS 时为 null */
         byte[] caCert();
+
+        /** MCP 密钥；null 表示未开启 /mcp */
+        String mcpKey();
+
+        /** MCP 协议处理（工具作用于共享目录）；mcpKey() 为 null 时不会被调用 */
+        io.github.jiemo9527.httpshare.mcp.McpEndpoint mcp();
     }
 
     public static final class Share {
@@ -414,6 +421,9 @@ public final class HttpServer {
         if (path.equals("/dav") || path.startsWith("/dav/")) {
             return dav(r, out);
         }
+        if (path.equals("/mcp")) {
+            return mcp(r, out);
+        }
         if (m.equals("OPTIONS")) {
             return options(out);
         }
@@ -569,6 +579,53 @@ public final class HttpServer {
 
     private boolean ok(OutputStream out) throws Exception {
         return sendJson(out, 200, new JSONObject().put("ok", true), null);
+    }
+
+    // ================================================================== MCP
+
+    /**
+     * /mcp：只认独立的 MCP 密钥（Bearer / X-API-Key），不认网页 Cookie 和访问密码。
+     * 先只凭请求头鉴权，通过后才读请求体；密钥错误同样计入 IP 封锁。
+     */
+    private boolean mcp(Req r, OutputStream out) throws Exception {
+        if (locked(r.ip)) {
+            throw new HttpError(429, "尝试次数过多，已封锁");
+        }
+        if (r.chunked) {
+            throw new HttpError(411, "需要 Content-Length");
+        }
+        String key = config.mcpKey();
+        io.github.jiemo9527.httpshare.mcp.McpEndpoint.Reply pre =
+                io.github.jiemo9527.httpshare.mcp.McpEndpoint.precheck(r.method, r::h, key, r.contentLength);
+        if (pre != null) {
+            if (pre.status == 401) {
+                String a = r.h("authorization");
+                String x = r.h("x-api-key");
+                if (a != null || x != null) {
+                    fail(r.ip, "mcp:" + (a != null ? a : x));
+                }
+            }
+            return mcpReply(out, pre);
+        }
+        loginOk(r.ip);
+        byte[] body = new byte[(int) r.contentLength];
+        int off = 0;
+        while (off < body.length) {
+            int n = r.body.read(body, off, body.length - off);
+            if (n < 0) {
+                throw new java.io.EOFException("请求体不完整");
+            }
+            off += n;
+        }
+        r.contentLength = 0;
+        io.github.jiemo9527.httpshare.mcp.McpEndpoint.Reply rep = config.mcp().handle(r.method, r::h, body);
+        return mcpReply(out, rep);
+    }
+
+    private boolean mcpReply(OutputStream out, io.github.jiemo9527.httpshare.mcp.McpEndpoint.Reply rep) throws IOException {
+        byte[] b = rep.body.getBytes(StandardCharsets.UTF_8);
+        String type = b.length == 0 ? "text/plain" : "application/json; charset=utf-8";
+        return send(out, rep.status, type, b, false, null, rep.extraHeaders);
     }
 
     // ================================================================== 认证
@@ -1550,6 +1607,7 @@ public final class HttpServer {
             case 403: return "Forbidden";
             case 404: return "Not Found";
             case 405: return "Method Not Allowed";
+            case 202: return "Accepted";
             case 409: return "Conflict";
             case 411: return "Length Required";
             case 413: return "Payload Too Large";

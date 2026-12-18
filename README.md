@@ -1,6 +1,6 @@
 # HTTP 共享 · HttpShare
 
-通过浏览器或网络盘（WebDAV）访问手机存储的 Android 应用（同时是 LSPosed 模块）。支持局域网和外网（Cloudflare 隧道，无需公网 IP），可用 root 共享 `/data`、`/system` 等系统目录，支持访问密码和 HTTPS。
+通过浏览器或网络盘（WebDAV）访问手机存储的 Android 应用（同时是 LSPosed 模块）。支持局域网和外网（Cloudflare 临时或固定隧道，无需公网 IP），可作为 MCP 服务器供 AI 客户端读写文件，可用 root 共享 `/data`、`/system` 等系统目录，支持访问密码和 HTTPS。
 
 下载：[Releases](https://github.com/jiemo9527/HttpShare/releases)（仅 arm64-v8a，Android 10+）
 
@@ -12,9 +12,10 @@
   - 访问密码：可一键随机生成 9–12 位（大小写字母 + 数字，去掉 0/O、1/l/I 等易混字符），保存后自动复制，可在设置里查看/复制。校验用加盐 SHA-256 哈希；明文用 Android Keystore（AES-GCM，密钥不可导出）加密保存，只能在本机 App 内解密。网页会话使用 HttpOnly + SameSite=Strict Cookie；同一 IP 连续输错 3 次封锁 2 小时（同一个错误密码被客户端自动重试只算一次）；封锁只保存在内存里，重启服务即全部解除。curl/wget 可以用 HTTP Basic，例如 `curl -u x:密码 URL`。
   - HTTPS（默认开启）：首次使用时在手机上生成「本地根证书」（每台手机不同，RSA-2048，10 年），再用它按当前局域网 IP 签发服务器证书（IP 变化后重启服务自动重签）。根证书带关键的名称约束，只能为内网 IP（10/8、172.16/12、192.168/16、100.64/10、127/8、169.254/16、fc00::/7、fe80::/10）和 localhost 签发——电脑信任它之后，即使私钥泄露也无法冒充任何公网网站（已实测 Windows 拒绝其签发的公网证书：`HasNotPermittedNameConstraint`）。浏览器首次会提示不受信任：核对 App 里显示的指纹，或下载 `地址/ca.cer` 装到“受信任的根证书颁发机构”后浏览器与 Windows 网络盘都不再报警。
   - 其他防护：写操作要求请求带自定义请求头（防 CSRF）；下载的文件以 `CSP: sandbox` 返回，防止共享目录里的 HTML/SVG 劫持会话；路径拒绝 `..`，普通共享不能通过符号链接越出共享目录。
-- **网络方式**：在首页启动按钮上方切换「仅局域网 / 自动 / CF 隧道」，服务运行中切换会自动重启服务。
+- **网络方式**：在首页启动按钮上方切换「仅局域网 / 自动 / 临时隧道 / 固定隧道」，服务运行中切换会自动重启服务。
   - 自动：网卡上有公网 IPv4 且与出口 IP 一致时直连，否则自动开 Cloudflare 临时隧道（`xxx.trycloudflare.com`，每次启动变化）。
-  - CF 隧道：不检测公网 IP，总是走 Cloudflare 隧道。
+  - 临时隧道：不检测公网 IP，总是走 Cloudflare 临时隧道；地址每次连接都会变。
+  - 固定隧道：用自己的域名，地址不变，见下文「固定隧道」。
   - 隧道无需公网 IP，蜂窝流量下可用；外网访问强制要求先设置访问密码，登录失败锁定按真实客户端 IP（`CF-Connecting-IP`）计。
   - 实现：内置 Termux 构建的 Android 版 cloudflared（arm64，`lib/arm64-v8a/libcloudflared.so`）。Go 程序在 Android 上无法使用系统 DNS、蜂窝下直连会报 network unreachable，所以 DNS（系统 DNS 失败时回落阿里/腾讯 DoH）、申请隧道、到 Cloudflare 边缘的 TCP 都由 App 的 Java 层完成，cloudflared 只连本地中继。
   - 已知：若手机装了 box_for_root/mihomo 等透明代理且 Cloudflare 域名被规则拦截，隧道会失败，需把本应用加入代理绕过名单。
@@ -29,6 +30,30 @@
 - **日志**：保存在本机（`files/log.txt`），App 被杀、服务或手机重启后都保留；最多保留最新 3000 行，超出只丢最早的，除非手动点「清空」不会清除。
 - **桌面图标**：默认显示，可在设置里手动隐藏（不再自动隐藏）。从 0.2 升级时会恢复一次被自动隐藏的图标。
 - **关于**：设置页底部的链接跳转到本项目 GitHub。
+
+## 固定隧道（v0.6.0）
+
+用自己托管在 Cloudflare 的域名，外网地址不随重启、断网重连而变化，适合长期给客户端（尤其是 MCP）配置。
+
+1. Cloudflare 控制台 → Zero Trust → 网络 → 隧道 → 创建隧道（Cloudflared），复制安装命令里的 Token。
+2. 给隧道添加公共主机名：服务类型与 URL 按 App 设置页显示的填写。默认开着 HTTPS，填 `HTTPS` + `localhost:8080`，并在「其他应用程序设置 → TLS」打开「无 TLS 验证」；关闭 HTTPS 时填 `HTTP` + `localhost:8080`。
+3. App「设置 → 固定隧道与 MCP」→「导入隧道 Token」（整条安装命令也可以粘贴）→「填写域名」。
+4. 「共享」页把网络方式切到「固定隧道」，启动服务。
+
+- Token 用 Android Keystore 加密保存。运行时通过权限 0600 的私有文件（`--token-file`）交给 cloudflared，不出现在命令行和环境变量里，会话结束即删除。
+- Token 无效或被撤销时停止重试，界面提示重新导入。Cloudflare 上的服务地址与本机端口或协议不符时，日志会给出警告。
+- 外网访问同样强制要求先设置访问密码。
+- 只想开放 MCP、不让外网访问网页时，可在 Cloudflare 隧道的公共主机名里加路径 `^/mcp$`，再为同一主机名加一条返回 404 的规则，其余路径就在 Cloudflare 边缘直接拒绝。局域网访问不受影响。
+
+## MCP（v0.6.0）
+
+`地址/mcp` 提供 MCP（Streamable HTTP，无状态 JSON）文件工具。Claude Code、Claude 网页/手机（自定义连接器）、Codex、Gemini CLI、Hermes 等客户端都能直接调用。默认关闭，在「设置 → 固定隧道与 MCP」里开启。
+
+- 工具：`fs_list`、`fs_read`（大文件分段）、`fs_write`（创建 / 覆盖 / 追加，二进制用 base64）、`fs_mkdir`、`fs_find`（文件名通配符）、`fs_stat`、`fs_move`、`fs_delete`（不可恢复）。
+- 鉴权：开启时生成独立的 256 位随机密钥，只认请求头 `Authorization: Bearer <密钥>`（或 `X-API-Key`）。不认访问密码、网页 Cookie 和网址参数。密钥错误计入同一套 IP 封锁。带 `Origin` 头的浏览器请求一律拒绝。「换新密钥」后旧密钥立即失效。
+- 范围：只作用于「内部存储」共享目录，路径拒绝 `..` 和经符号链接越界。共享类型为「系统位置（ROOT）」时全部拒绝，MCP 不提供 root 访问。写入权限跟随网页端的两个开关：「上传 / 新建」管新建，「改名 / 删除」管覆盖、追加已有文件、移动和删除。
+- 「复制客户端配置…」可直接生成 Claude Code、Claude 网页/手机、Codex、Gemini CLI、Hermes 的配置；Codex 的密钥放在环境变量 `HTTPSHARE_MCP_KEY` 里。
+- 建议只经固定隧道使用：临时隧道的地址会变，客户端配置需要跟着改。
 
 ## FTP（v0.5.1）
 
@@ -55,6 +80,7 @@ APK 仅含 arm64-v8a 的 cloudflared（约 29 MB，压缩后 APK 约 11 MB）；
 
 ```
 gradle assembleDebug
+gradle testDebugUnitTest
 python -m unittest discover -s tests
 ```
 
@@ -67,4 +93,5 @@ MIT，见 [LICENSE](LICENSE)。内置的 cloudflared 为 Apache-2.0，见 [THIRD
 ## 注意
 
 - 开启 ROOT 且允许改名/删除时，网页端可以删除系统文件，请务必设置访问密码，并只在可信网络中使用。
+- MCP 密钥可以读写、删除共享目录里的文件，只填进你自己的客户端；泄露后立即「换新密钥」或关闭 MCP。
 - 服务运行期间会持有 WakeLock 和 WifiLock，保证息屏后仍可访问，因此会增加耗电；不用时请停止服务。
